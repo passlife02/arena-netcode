@@ -59,41 +59,70 @@ namespace Arena.Net
             return buf;
         }
 
+        /// <summary>一个 Input 包最多带几帧历史输入。丢包时靠它补，不靠重传。</summary>
+        public static int InputRedundancy = 3;
+
+        /// <summary>单帧版，老调用方不用改。</summary>
         public static byte[] BuildInput(byte playerId, in InputState s)
+            => BuildInput(playerId, new[] { s });
+
+        /// <summary>
+        /// 多帧版：frames 按时间顺序（最后一个是本次新输入）。
+        /// 收方按 Seq 去重，所以同一帧被发两次不会重复计算。
+        /// </summary>
+        public static byte[] BuildInput(byte playerId, InputState[] frames)
         {
-            using var ms = new MemoryStream(32);
+            int count = frames == null ? 0 : frames.Length;
+            using var ms = new MemoryStream(8 + 25 * count);
             using var w = new BinaryWriter(ms);
             w.Write((byte)PacketType.Input);
             w.Write(playerId);
-            w.Write(s.Seq);
-            w.Write(s.MoveX);
-            w.Write(s.MoveY);
-            w.Write(s.Dash);
-            w.Write(s.AimX);
-            w.Write(s.AimY);
-            w.Write(s.Fire);
-            w.Write(s.ViewLagMs);
+            w.Write((byte)count);
+            for (int i = 0; i < count; i++) WriteFrame(w, frames[i]);   // 由旧到新，先到的先应用
             return ms.ToArray();
         }
 
-        public static (byte playerId, InputState input) ReadInput(byte[] data)
+        private static void WriteFrame(BinaryWriter w, in InputState f)
+        {
+            w.Write(f.Seq);
+            w.Write(f.MoveX);
+            w.Write(f.MoveY);
+            w.Write(f.Dash);
+            w.Write(f.AimX);
+            w.Write(f.AimY);
+            w.Write(f.Fire);
+            w.Write(f.ViewLagMs);
+        }
+
+        private static InputState ReadFrame(BinaryReader r) => new InputState
+        {
+            Seq = r.ReadUInt32(),
+            MoveX = r.ReadSingle(),
+            MoveY = r.ReadSingle(),
+            Dash = r.ReadBoolean(),
+            AimX = r.ReadSingle(),
+            AimY = r.ReadSingle(),
+            Fire = r.ReadBoolean(),
+            ViewLagMs = r.ReadSingle(),
+        };
+
+        public static (byte playerId, InputState[] frames) ReadInputFrames(byte[] data)
         {
             using var ms = new MemoryStream(data);
             using var r = new BinaryReader(ms);
             r.ReadByte();
             byte playerId = r.ReadByte();
-            var input = new InputState
-            {
-                Seq = r.ReadUInt32(),
-                MoveX = r.ReadSingle(),
-                MoveY = r.ReadSingle(),
-                Dash = r.ReadBoolean(),
-                AimX = r.ReadSingle(),
-                AimY = r.ReadSingle(),
-                Fire = r.ReadBoolean(),
-                ViewLagMs = r.ReadSingle(),
-            };
-            return (playerId, input);
+            int count = r.ReadByte();
+            var frames = new InputState[count];
+            for (int i = 0; i < count; i++) frames[i] = ReadFrame(r);
+            return (playerId, frames);
+        }
+
+        /// <summary>只取最新一帧，等价于原来单帧接口的返回值。</summary>
+        public static (byte playerId, InputState input) ReadInput(byte[] data)
+        {
+            var (playerId, frames) = ReadInputFrames(data);
+            return (playerId, frames.Length > 0 ? frames[frames.Length - 1] : default);
         }
 
         public static byte[] BuildSnapshot(Snapshot snap)
