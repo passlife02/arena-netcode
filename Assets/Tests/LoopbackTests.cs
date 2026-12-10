@@ -167,5 +167,71 @@ namespace Arena.Tests
             var target = rig.Server.Sim.Fighters[1];
             Assert.That(target.Hp, Is.LessThan(ArenaSim.MaxHp), "子弹没有打到对手");
         }
+
+        [Test]
+        public void Input_Roundtrip_PreservesViewLag()
+        {
+            var input = new InputState
+            {
+                Seq = 7, MoveX = 0.5f, MoveY = -0.5f, Dash = true,
+                AimX = 1f, AimY = 0f, Fire = true, ViewLagMs = 137.5f,
+            };
+            var (playerId, back) = Wire.ReadInput(Wire.BuildInput(1, input));
+            Assert.That(playerId, Is.EqualTo(1));
+            Assert.That(back.ViewLagMs, Is.EqualTo(137.5f).Within(0.001f), "客户端观感延迟没有随输入传上去");
+            Assert.That(back.Fire, Is.True);
+            Assert.That(back.Seq, Is.EqualTo(7u));
+        }
+
+        [Test]
+        public void Server_RewindsByClientViewLag()
+        {
+            var hub = new LoopbackHub();
+            var server = new NetServer(hub.CreateLink());
+
+            server.ApplyInput(0, new InputState { Seq = 1, ViewLagMs = 200f });
+            server.Tick();
+            Assert.That(server.LastRewindTicks, Is.EqualTo(4), "200 ms 观感延迟应折成 4 个 tick");
+
+            server.LagCompensation = false;
+            server.ApplyInput(0, new InputState { Seq = 2, ViewLagMs = 200f });
+            server.Tick();
+            Assert.That(server.LastRewindTicks, Is.EqualTo(0), "关掉回滚后不该再回溯");
+        }
+
+        [Test]
+        public void LagCompensation_HitsWhereTargetWasSeen()
+        {
+            // 射手固定在原点朝 +x；目标从 (1.6, -1.2) 以 5 m/s 沿 +y 匀速走。
+            // 第 20 tick 开火，瞄的是「18 tick 前目标所在的那条线」。
+            // 不回滚 → 服务器拿当前帧判定，目标已跑到 y≈3.8，打空；
+            // 回滚 18 tick → 判定用第 2~4 tick 的位置，正中弹道。
+            int Run(int rewind)
+            {
+                var sim = new ArenaSim();
+                sim.Reset();
+                var f0 = sim.Fighters[0];
+                f0.Pos = new Vec2(0f, 0f);
+                sim.Fighters[0] = f0;
+                var f1 = sim.Fighters[1];
+                f1.Pos = new Vec2(1.6f, -1.2f);
+                sim.Fighters[1] = f1;
+
+                var idle = InputState.None(0);
+                var up = new InputState { Seq = 1, MoveY = 1f };
+
+                for (int i = 0; i < 20; i++)
+                    sim.Step(new[] { idle, up }, NetServer.TickDt, new[] { 0, 0 });
+
+                var fire = new InputState { Seq = 2, AimX = 1f, AimY = 0f, Fire = true };
+                for (int i = 0; i < 6; i++)
+                    sim.Step(new[] { i == 0 ? fire : idle, up }, NetServer.TickDt, new[] { rewind, 0 });
+
+                return sim.DamageEvents;
+            }
+
+            Assert.That(Run(0), Is.EqualTo(0), "不回滚时这一枪本来就该打空");
+            Assert.That(Run(18), Is.GreaterThanOrEqualTo(1), "回滚后应该判中");
+        }
     }
 }

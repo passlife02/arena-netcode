@@ -8,7 +8,7 @@
 |---|---|---|
 | `Hello (1)` | C → S | 无 |
 | `Welcome (2)` | S → C | `playerId` |
-| `Input (3)` | C → S | `playerId` · `Seq` · `moveX/moveY` · `dash` · `aimX/aimY` · `fire` |
+| `Input (3)` | C → S | `playerId` · `Seq` · `moveX/moveY` · `dash` · `aimX/aimY` · `fire` · `viewLagMs` |
 | `Snapshot (4)` | S → C | `tick` · 2×`PlayerState` · `bullet[]` |
 
 `PlayerState` 里带 `ackSeq`：服务器告诉客户端"你第 N 帧的输入我收到了、也用上了"。
@@ -21,6 +21,7 @@
 ```
 Pump()       收包：Hello → 回 Welcome；Input → ApplyInput
 ApplyInput   如果 input.Seq <= 已应用序号，直接丢（乱序/重复都不怕）
+             同时把 input.ViewLagMs 折成回溯 tick 数存进 _rewind
 Tick()       用"每个玩家最后一次输入"推进模拟 → 写 ackSeq → 广播快照
 ```
 
@@ -28,7 +29,7 @@ Tick()       用"每个玩家最后一次输入"推进模拟 → 写 ackSeq → 
 
 ```
 Frame(dt, input)
-  1. 20 Hz 采样一次输入，塞进 pending 队列，发出去
+  1. 20 Hz 采样一次输入，塞进 pending 队列，发出去（带上 ViewLagMs）
   2. 立刻用这条输入在本地预测推进（按键零延迟的手感来源）
   3. 收到快照 → Reconcile
 ```
@@ -56,7 +57,20 @@ Frame(dt, input)
 `ArenaSim` 不读 `Time.deltaTime`、不用随机数、不用物理引擎，`Step(inputs, dt)` 只依赖输入与固定 dt。
 这条约束是回滚重放能对上的前提 —— 一旦模拟里掺进随机数或引擎物理，重放就必然漂移。
 
-## 6. LoopbackHub
+## 6. 命中回滚
+
+每条 `Input` 带 `ViewLagMs`，客户端自己算：`RTT/2 + 插值延迟`（RTT 由「发出第 N 帧 → 收到
+ackSeq=N 的快照」这段本地时间差平滑得到）。服务器把它折算成 tick 数（除以 50 ms），
+判定子弹命中时用 `HistoryPos(目标, 回溯 tick)` 而不是当前帧位置。
+
+历史位置是 40 tick 的环形缓冲，每 tick 记一次两人坐标。回溯超过 2 秒就钳到最旧一帧——
+再久就没有意义了，那时早该判定为掉线。
+
+一个容易忽略的点：**回滚补的是「我看到的」与「服务器上的」之间的时间差，不是子弹飞行时间。**
+子弹飞 0.4 秒、目标在飞的时间里横移 2 m，回滚再多也打不中。要彻底解决只能做 hitscan：
+开火瞬间回溯判定，命中再补一条视觉弹道。
+
+## 7. LoopbackHub
 
 纯内存总线：每个 `Link` 是实现 `ITransport` 的端点，`Send` 把包广播给其它所有 Link，
 按 `LatencyMs + Jitter` 排序后到点投递，`LossRate` 按概率丢。

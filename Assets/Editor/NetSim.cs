@@ -8,7 +8,7 @@ namespace Arena.EditorTools
 {
     /// <summary>
     /// 离线网络模拟：不开场景、不进游戏，直接把 服务器 + 两个客户端 跑 N 秒，
-    /// 输出「收敛误差 / 快照数 / 修正次数 / 上行带宽」。菜单和批处理都能调。
+    /// 输出「收敛误差 / 快照数 / 修正次数 / 上行带宽 / 命中 / 回滚深度」。菜单和批处理都能调。
     /// </summary>
     public static class NetSim
     {
@@ -62,7 +62,7 @@ namespace Arena.EditorTools
 
             double frameSec = 1.0 / 60.0, frameMs = 1000.0 / 60.0, tickAcc = 0;
             double sumErr = 0, maxErr = 0;
-            int samples = 0;
+            int samples = 0, maxRewind = 0;
 
             for (int f = 0; f < seconds * 60.0; f++)
             {
@@ -81,7 +81,12 @@ namespace Arena.EditorTools
 
                 server.Pump();
                 tickAcc += frameSec;
-                while (tickAcc >= NetServer.TickDt) { tickAcc -= NetServer.TickDt; server.Tick(); }
+                while (tickAcc >= NetServer.TickDt)
+                {
+                    tickAcc -= NetServer.TickDt;
+                    server.Tick();
+                    maxRewind = Math.Max(maxRewind, server.LastRewindTicks);
+                }
                 hub.Advance(frameMs);
 
                 var auth = server.Sim.Fighters[0].Pos;
@@ -95,7 +100,7 @@ namespace Arena.EditorTools
             Debug.Log("[NetSim] latency=" + latencyMs + "ms loss=" + lossPercent + "%  平均误差="
                       + (sumErr / Math.Max(1, samples) * 100).ToString("F2") + "cm  最大="
                       + (maxErr * 100).ToString("F2") + "cm  快照=" + clients[0].Snapshots
-                      + "  修正=" + clients[0].Corrections + "  服务器上行=" + kbPerSec.ToString("F1") + "KB/s");
+                      + "  修正=" + clients[0].Corrections + "  服务器上行=" + kbPerSec.ToString("F1") + "KB/s  命中=" + server.Hits + "  最大回滚=" + maxRewind + " tick");
         }
     }
 }
