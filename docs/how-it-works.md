@@ -8,10 +8,12 @@
 |---|---|---|
 | `Hello (1)` | C → S | 无 |
 | `Welcome (2)` | S → C | `playerId` |
-| `Input (3)` | C → S | `playerId` · `Seq` · `moveX/moveY` · `dash` · `aimX/aimY` · `fire` · `viewLagMs` |
+| `Input (3)` | C → S | `playerId` · `count` · `[Seq · moveX/moveY · dash · aimX/aimY · fire · viewLagMs] × count` |
 | `Snapshot (4)` | S → C | `tick` · 2×`PlayerState` · `bullet[]` |
 
-`PlayerState` 里带 `ackSeq`：服务器告诉客户端"你第 N 帧的输入我收到了、也用上了"。
+一个 Input 包装 **1~3 帧**输入（`count` 是帧数，由旧到新排列）。多发两帧是为了在丢包时补——见第 7 节。
+
+`PlayerState` 里带 `ackSeq`：服务器告诉客户端"你第 N 帧的输入我**已经消费**了"，客户端据此丢掉 `Seq <= ackSeq` 的待重放输入。
 一个快照约 60~90 字节，20 Hz 下就是 1.2~1.8 KB/s，实测 2.1 KB/s（含包头与 UDP 封装开销）。
 
 ## 2. 服务器
@@ -19,11 +21,20 @@
 固定步长 0.05 s，`Update` 里累加时间、够一个 tick 才推进一次（不跟渲染帧率走）。
 
 ```
-Pump()       收包：Hello → 回 Welcome；Input → ApplyInput
-ApplyInput   如果 input.Seq <= 已应用序号，直接丢（乱序/重复都不怕）
-             同时把 input.ViewLagMs 折成回溯 tick 数存进 _rewind
-Tick()       用"每个玩家最后一次输入"推进模拟 → 写 ackSeq → 广播快照
+Pump()       收包：Hello → 回 Welcome；Input → 把包里的帧逐帧 ApplyInput
+ApplyInput   如果 Seq <= 已达最大序号，直接丢（乱序/重复都不怕）
+             否则塞进该玩家的 Seq 缓冲区（最多 64 帧）
+Tick()       每个玩家取 _nextSeq 那一帧消费 → 记 _rewind → _nextSeq++
+             该帧没到：沿用上一帧顶一次，StarvedTicks++，_nextSeq 不动（等它到）
+             推进模拟 → 写 ackSeq = _nextSeq-1 → 广播快照
 ```
+
+**为什么要缓冲，而不是"用最新的一帧"？** 因为 tick 与输入是 1:1 的（都 20 Hz）。
+收到 3 帧就一口气用到最后一帧，等于把中间两帧的时间"挤"没了——角色少走两帧、位置偏，
+客户端下次收到快照就得回滚修正。缓冲让它一帧一帧地走，位置才对得上。
+
+代价是**服务器会滞后输入到达时间的抖动**：正常情况 `_nextSeq` 追着最新帧走，网络一卡就吃缓冲。
+缓冲上限 64 帧（3.2 秒），超过就说明这个玩家已经掉线级别了。
 
 ## 3. 客户端
 
