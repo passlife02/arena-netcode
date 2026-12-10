@@ -156,7 +156,7 @@ namespace Arena.Unity
 
             GUI.Label(new Rect(12, 12, 320, 110), hud, style);
             GUI.Label(new Rect(12, Screen.height - 34, 620, 24),
-                "WASD 移动 · 鼠标瞮准 · 左键开火 · 空格冲刺 ｜ 开两个实例：一个 Host，一个 Client 连 127.0.0.1", style);
+                "WASD 移动 · 鼠标瞄准 · 左键开火 · 空格冲刺 ｜ 开两个实例：一个 Host，一个 Client 连 127.0.0.1", style);
 
             DrawWorld();
         }
