@@ -15,7 +15,7 @@ namespace Arena.Unity
         public int serverPort = 7777;
         public string serverAddress = "127.0.0.1";
 
-        [Header("模拟")]
+        [Header("模拟（作用在真实 UDP 上；置 0 则直通）")]
         [Range(0, 300)] public int simulateLatencyMs = 60;
         [Range(0, 30)] public int simulateLossPercent;
 
@@ -27,6 +27,8 @@ namespace Arena.Unity
         private NetClient _client;
         private ITransport _serverTransport;
         private ITransport _clientTransport;
+        private SimulatedTransport _simServer;
+        private SimulatedTransport _simClient;
 
         private double _tickAccum;
         private Vector2 _move;
@@ -41,16 +43,16 @@ namespace Arena.Unity
         {
             if (mode == Mode.Host)
             {
-                _serverTransport = new UdpTransport(serverPort);
+                _serverTransport = Wrap(new UdpTransport(serverPort), 7);
                 _server = new NetServer(_serverTransport);
 
-                _clientTransport = new UdpTransport(serverPort + 1, serverAddress, serverPort);
+                _clientTransport = Wrap(new UdpTransport(serverPort + 1, serverAddress, serverPort), 11);
                 _client = new NetClient(_clientTransport, 0);
                 Debug.Log("[Arena] Host 已启动，端口 " + serverPort);
             }
             else
             {
-                _clientTransport = new UdpTransport(serverPort + 1, serverAddress, serverPort);
+                _clientTransport = Wrap(new UdpTransport(serverPort + 1, serverAddress, serverPort), 11);
                 _client = new NetClient(_clientTransport, 1);
                 _client.SendHello();
                 Debug.Log("[Arena] 连接 " + serverAddress + ":" + serverPort);
@@ -59,10 +61,25 @@ namespace Arena.Unity
             _client.InterpolationDelayMs = 100;
         }
 
+        /// <summary>需要模拟时把真实传输包一层，并把包装器记下来以便每帧推进时钟。</summary>
+        private ITransport Wrap(ITransport raw, int seed)
+        {
+            if (simulateLatencyMs <= 0 && simulateLossPercent <= 0) return raw;
+
+            var sim = new SimulatedTransport(raw, simulateLatencyMs, simulateLossPercent, seed);
+            if (_simServer == null) _simServer = sim;
+            else _simClient = sim;
+            return sim;
+        }
+
         private void Update()
         {
             float dt = Time.deltaTime;
             SampleInput();
+
+            double dtMs = dt * 1000.0;
+            _simServer?.Tick(dtMs);
+            _simClient?.Tick(dtMs);
 
             if (_server != null)
             {
@@ -154,7 +171,13 @@ namespace Arena.Unity
                          + "快照 " + _client.Snapshots + "  未确认输入 " + _client.PendingInputs + "\n"
                          + "修正 " + _client.Corrections + " 次  平均 " + (_client.AvgCorrection * 100).ToString("F1") + " cm";
 
-            GUI.Label(new Rect(12, 12, 320, 110), hud, style);
+            if (_simServer != null || _simClient != null)
+            {
+                int dropped = (_simServer != null ? _simServer.Dropped : 0) + (_simClient != null ? _simClient.Dropped : 0);
+                hud += "\n模拟 单程 " + simulateLatencyMs + " ms  丢包 " + simulateLossPercent + "%  已丢 " + dropped + " 包";
+            }
+
+            GUI.Label(new Rect(12, 12, 360, 130), hud, style);
             GUI.Label(new Rect(12, Screen.height - 34, 620, 24),
                 "WASD 移动 · 鼠标瞄准 · 左键开火 · 空格冲刺 ｜ 开两个实例：一个 Host，一个 Client 连 127.0.0.1", style);
 
