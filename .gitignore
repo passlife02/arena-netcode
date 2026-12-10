@@ -1,0 +1,36 @@
+# Unity
+[Ll]ibrary/
+[Tt]emp/
+[Oo]bj/
+[Bb]uild/
+[Bb]uilds/
+[Ll]ogs/
+[Uu]ser[Ss]ettings/
+[Mm]emoryCaptures/
+*.csproj
+*.sln
+*.user
+*.unityproj
+*.pidb
+*.booproj
+*.svd
+*.pdb
+*.mdb
+*.opendb
+*.VC.db
+sysinfo.txt
+*.apk
+*.aab
+*.unitypackage
+
+# 测试与模拟产物
+test-results.xml
+unity-*.log
+
+# 日志
+*.log
+
+# Unity 重新生成的元数据（本地需要，仓库不带）
+*.meta
+ProjectSettings/*
+!ProjectSettings/ProjectVersion.txt
