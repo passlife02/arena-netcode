@@ -13,6 +13,12 @@ namespace Arena.Net
         private readonly ArenaSim _sim = new ArenaSim();
         private readonly InputState[] _inputs = new InputState[2];
         private readonly uint[] _appliedSeq = new uint[2];
+        private readonly int[] _rewind = new int[2];
+
+        /// <summary>命中回滚开关：关掉就是"服务器按当前帧判定"的朴素实现。</summary>
+        public bool LagCompensation { get; set; } = true;
+        public int LastRewindTicks => _sim.LastRewindTicks;
+        public int Hits => _sim.DamageEvents;
 
         public int TicksSent { get; private set; }
         public int PacketsIn { get; private set; }
@@ -50,12 +56,15 @@ namespace Arena.Net
             if (input.Seq <= _appliedSeq[playerId]) return;   // 乱序/重复包直接丢
             _inputs[playerId] = input;
             _appliedSeq[playerId] = input.Seq;
+            _rewind[playerId] = LagCompensation
+                ? (int)Math.Round(Math.Clamp(input.ViewLagMs, 0f, 1000f) / (TickDt * 1000f))
+                : 0;
         }
 
         /// <summary>推进一个 tick 并广播快照。</summary>
         public void Tick()
         {
-            _sim.Step(_inputs, TickDt);
+            _sim.Step(_inputs, TickDt, _rewind);
             for (int i = 0; i < 2; i++) _sim.Fighters[i].AckSeq = _appliedSeq[i];
             _transport.Send(Wire.BuildSnapshot(_sim.ToSnapshot()));
             TicksSent++;
@@ -70,6 +79,7 @@ namespace Arena.Net
         private readonly Queue<InputState> _pending = new Queue<InputState>();
         private readonly Queue<(double t, Vec2 pos)> _remote = new Queue<(double, Vec2)>();
 
+        private readonly Dictionary<uint, double> _sentAt = new Dictionary<uint, double>();
         private uint _seq;
         private double _accum;
         private double _clock;
@@ -82,6 +92,10 @@ namespace Arena.Net
         public double AvgCorrection => Corrections > 0 ? TotalCorrection / Corrections : 0;
         public int PendingInputs => _pending.Count;
         public double InterpolationDelayMs { get; set; } = 100;
+        /// <summary>平滑后的往返时延（毫秒）。</summary>
+        public double RttMs { get; private set; } = 60;
+        /// <summary>客户端看到的世界比服务器落后多少：RTT/2 + 插值延迟。</summary>
+        public float ViewLagMs => (float)(RttMs * 0.5 + InterpolationDelayMs);
         public Vec2 LocalPos => _predicted.Fighters[ClientId].Pos;
         public byte LocalHp => _predicted.Fighters[ClientId].Hp;
         public Vec2 RemotePos { get; private set; }
@@ -108,7 +122,9 @@ namespace Arena.Net
             {
                 _accum -= NetServer.TickDt;
                 input.Seq = ++_seq;
+                input.ViewLagMs = ViewLagMs;
                 _pending.Enqueue(input);
+                _sentAt[input.Seq] = _clock;
                 _transport.Send(Wire.BuildInput(ClientId, input));
                 StepWith(input);
             }
@@ -135,6 +151,16 @@ namespace Arena.Net
             Snapshots++;
             var before = _predicted.Fighters[ClientId].Pos;
             uint ack = snap.Players[ClientId].AckSeq;
+
+            if (_sentAt.TryGetValue(ack, out var sent))
+            {
+                double rtt = (_clock - sent) * 1000.0;
+                if (rtt > 0 && rtt < 5000) RttMs = RttMs * 0.8 + rtt * 0.2;
+            }
+            foreach (var key in new List<uint>(_sentAt.Keys))
+            {
+                if (key <= ack) _sentAt.Remove(key);
+            }
 
             while (_pending.Count > 0 && _pending.Peek().Seq <= ack) _pending.Dequeue();
 

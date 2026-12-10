@@ -52,11 +52,27 @@ namespace Arena.Game
         private ushort _nextBulletId = 1;
         private readonly Random _rng = new Random(7);
 
+        // ---- 命中回滚（lag compensation）用的历史位置 ----
+        public const int HistorySize = 40;              // 40 tick = 2 秒（20 tick/s）
+        private readonly Vec2[] _history = new Vec2[HistorySize * 2];
+        private readonly int[] _rewindTicks = new int[2];
+
+        /// <summary>本次 Step 用到的最大回溯 tick 数（0 表示没回溯）。</summary>
+        public int LastRewindTicks { get; private set; }
+        /// <summary>累计掉血次数，用来统计命中。</summary>
+        public int DamageEvents { get; private set; }
+        public int LastHitTick { get; private set; }
+
         public void Reset()
         {
             Tick = 0;
             Bullets.Clear();
             _nextBulletId = 1;
+            Array.Clear(_history, 0, _history.Length);
+            _rewindTicks[0] = _rewindTicks[1] = 0;
+            LastRewindTicks = 0;
+            DamageEvents = 0;
+            LastHitTick = -1;
             for (int i = 0; i < 2; i++)
             {
                 Fighters[i] = new Fighter
@@ -69,10 +85,17 @@ namespace Arena.Game
             }
         }
 
-        /// <summary>推进一个固定步长；inputs 为两名玩家的当前输入。</summary>
-        public void Step(InputState[] inputs, float dt)
+        /// <summary>推进一个固定步长；inputs 为两名玩家的当前输入，rewindTicks 为各自的回溯深度。</summary>
+        public void Step(InputState[] inputs, float dt, int[] rewindTicks = null)
         {
             Tick++;
+            for (int i = 0; i < 2; i++)
+            {
+                _rewindTicks[i] = rewindTicks == null
+                    ? 0
+                    : Math.Clamp(rewindTicks[i], 0, HistorySize - 1);
+            }
+            LastRewindTicks = Math.Max(_rewindTicks[0], _rewindTicks[1]);
             for (int i = 0; i < 2; i++)
             {
                 ref var f = ref Fighters[i];
@@ -116,6 +139,28 @@ namespace Arena.Game
             }
 
             StepBullets(dt);
+            RecordHistory();
+        }
+
+        private void RecordHistory()
+        {
+            int slot = Mod(Tick, HistorySize) * 2;
+            _history[slot] = Fighters[0].Pos;
+            _history[slot + 1] = Fighters[1].Pos;
+        }
+
+        /// <summary>取某名玩家 ticksAgo 个 tick 之前的位置（超出历史则钳到最旧一帧）。</summary>
+        public Vec2 HistoryPos(int fighter, int ticksAgo)
+        {
+            int t = Math.Clamp(Tick - ticksAgo, Tick - HistorySize + 1, Tick);
+            if (t < 0) t = 0;
+            return _history[Mod(t, HistorySize) * 2 + fighter];
+        }
+
+        private static int Mod(int a, int m)
+        {
+            int r = a % m;
+            return r < 0 ? r + m : r;
         }
 
         private void SpawnBullet(int owner, Vec2 pos, Vec2 dir)
@@ -147,8 +192,14 @@ namespace Arena.Game
                     for (int j = 0; j < 2; j++)
                     {
                         if (j == b.Owner || !Fighters[j].Alive) continue;
-                        if ((Fighters[j].Pos - b.Pos).Length <= PlayerRadius + BulletRadius)
+                        // 命中回滚：按射击者「看到的世界」判定，而不是服务器当前帧
+                        var targetPos = _rewindTicks[b.Owner] > 0
+                            ? HistoryPos(j, _rewindTicks[b.Owner])
+                            : Fighters[j].Pos;
+                        if ((targetPos - b.Pos).Length <= PlayerRadius + BulletRadius)
                         {
+                            DamageEvents++;
+                            LastHitTick = Tick;
                             Fighters[j].Hp = (byte)Math.Max(0, Fighters[j].Hp - BulletDamage);
                             if (Fighters[j].Hp == 0) Fighters[j].Alive = false;
                             remove = true;

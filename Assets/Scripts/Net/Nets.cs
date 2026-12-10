@@ -16,6 +16,8 @@ namespace Arena.Net
         public bool Dash;
         public float AimX, AimY;     // 归一化方向
         public bool Fire;
+        /// <summary>客户端自己估的「我看到的世界落后服务器多少毫秒」= RTT/2 + 插值延迟。</summary>
+        public float ViewLagMs;
 
         public static InputState None(uint seq) => new InputState { Seq = seq };
     }
@@ -70,6 +72,7 @@ namespace Arena.Net
             w.Write(s.AimX);
             w.Write(s.AimY);
             w.Write(s.Fire);
+            w.Write(s.ViewLagMs);
             return ms.ToArray();
         }
 
@@ -88,6 +91,7 @@ namespace Arena.Net
                 AimX = r.ReadSingle(),
                 AimY = r.ReadSingle(),
                 Fire = r.ReadBoolean(),
+                ViewLagMs = r.ReadSingle(),
             };
             return (playerId, input);
         }
