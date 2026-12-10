@@ -25,8 +25,16 @@ namespace Arena.EditorTools
         [MenuItem("Arena/Run Net Simulation")]
         public static void RunFromMenu()
         {
-            Run(10.0, 60, 0);
-            Run(10.0, 120, 5);
+            RunMatrix(10.0);
+        }
+
+        /// <summary>四种组合：无冗余 / 有冗余 × 好网 / 弱网，用来量化冗余与缓冲各自的价值。</summary>
+        private static void RunMatrix(double seconds)
+        {
+            Run(seconds, 60, 0, redundancy: 1);
+            Run(seconds, 60, 0, redundancy: 3);
+            Run(seconds, 120, 5, redundancy: 1);
+            Run(seconds, 120, 5, redundancy: 3);
         }
 
         /// <summary>批处理入口：Unity -executeMethod Arena.EditorTools.NetSim.RunHeadless -quit</summary>
@@ -34,8 +42,7 @@ namespace Arena.EditorTools
         {
             try
             {
-                Run(20.0, 60, 0);
-                Run(20.0, 120, 5);
+                RunMatrix(20.0);
             }
             catch (Exception e)
             {
@@ -47,8 +54,9 @@ namespace Arena.EditorTools
             }
         }
 
-        private static void Run(double seconds, double latencyMs, double lossPercent)
+        private static void Run(double seconds, double latencyMs, double lossPercent, int redundancy = 3)
         {
+            Wire.InputRedundancy = redundancy;
             var hub = new LoopbackHub(11) { LatencyMs = latencyMs, LossRate = lossPercent / 100.0 };
             var serverLink = new CountingTransport(hub.CreateLink());
             var server = new NetServer(serverLink);
@@ -100,7 +108,7 @@ namespace Arena.EditorTools
             Debug.Log("[NetSim] latency=" + latencyMs + "ms loss=" + lossPercent + "%  平均误差="
                       + (sumErr / Math.Max(1, samples) * 100).ToString("F2") + "cm  最大="
                       + (maxErr * 100).ToString("F2") + "cm  快照=" + clients[0].Snapshots
-                      + "  修正=" + clients[0].Corrections + "  服务器上行=" + kbPerSec.ToString("F1") + "KB/s  命中=" + server.Hits + "  最大回滚=" + maxRewind + " tick");
+                      + "  修正=" + clients[0].Corrections + "  服务器上行=" + kbPerSec.ToString("F1") + "KB/s  命中=" + server.Hits + "  最大回滚=" + maxRewind + " tick  输入缺口=" + server.InputGaps + "  饥饿tick=" + server.StarvedTicks + "  冗余=" + redundancy);
         }
     }
 }

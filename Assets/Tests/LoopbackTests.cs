@@ -233,5 +233,74 @@ namespace Arena.Tests
             Assert.That(Run(0), Is.EqualTo(0), "不回滚时这一枪本来就该打空");
             Assert.That(Run(18), Is.GreaterThanOrEqualTo(1), "回滚后应该判中");
         }
+
+        [Test]
+        public void Wire_InputCarriesMultipleFrames()
+        {
+            var frames = new[]
+            {
+                new InputState { Seq = 1, MoveX = 0.1f, AimX = 1f },
+                new InputState { Seq = 2, MoveX = 0.2f, AimX = 1f },
+                new InputState { Seq = 3, MoveX = 0.3f, Dash = true, AimX = 1f },
+            };
+
+            var (playerId, back) = Wire.ReadInputFrames(Wire.BuildInput(1, frames));
+
+            Assert.That(playerId, Is.EqualTo(1));
+            Assert.That(back.Length, Is.EqualTo(3));
+            Assert.That(back[0].Seq, Is.EqualTo(1u));
+            Assert.That(back[2].Seq, Is.EqualTo(3u));
+            Assert.That(back[2].Dash, Is.True);
+            Assert.That(Wire.ReadInput(Wire.BuildInput(1, frames)).input.Seq, Is.EqualTo(3u),
+                "单帧接口应拿到最新一帧");
+        }
+
+        [Test]
+        public void Server_AppliesRedundantFrames_WithoutGap()
+        {
+            var hub = new LoopbackHub();
+            var server = new NetServer(hub.CreateLink());
+
+            // 带冗余时同一个包里有连续几帧，逐帧应用后序号应当是连续的
+            var frames = new[]
+            {
+                new InputState { Seq = 1, MoveX = 1f },
+                new InputState { Seq = 2, MoveX = 1f },
+                new InputState { Seq = 3, MoveX = 1f },
+            };
+            var (_, back) = Wire.ReadInputFrames(Wire.BuildInput(0, frames));
+            foreach (var f in back) server.ApplyInput(0, f);
+
+            Assert.That(server.InputGaps, Is.EqualTo(0), "连续三帧都在，不该记缺口");
+        }
+
+        [Test]
+        public void LossyHub_HasNoInputGap_WhenRedundant()
+        {
+            var hub = new LoopbackHub(5) { LatencyMs = 80, LossRate = 0.05 };
+            var server = new NetServer(hub.CreateLink());
+            var client = new NetClient(hub.CreateLink(), 0);
+            client.SendHello();
+
+            const double frameMs = 1000.0 / 60.0;
+            const double frameSec = 1.0 / 60.0;
+            double tickAcc = 0;
+
+            for (int i = 0; i < 900; i++)
+            {
+                client.Frame(frameSec, Move(1f, 0f, (uint)(i + 1)));
+                server.Pump();
+                tickAcc += frameSec;
+                while (tickAcc >= NetServer.TickDt)
+                {
+                    tickAcc -= NetServer.TickDt;
+                    server.Tick();
+                }
+                hub.Advance(frameMs);
+            }
+
+            Assert.That(server.InputGaps, Is.EqualTo(0), "5% 丢包 + 每包带 3 帧，不应该再出现输入缺口");
+            Assert.That(client.Snapshots, Is.GreaterThan(200), "15 秒 × 20Hz 应该有 200 个以上快照");
+        }
     }
 }
