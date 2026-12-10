@@ -9,9 +9,20 @@ namespace Arena.Net
     {
         public const float TickDt = 0.05f;
 
+        /// <summary>每个玩家最多缓存多少帧待消费输入（够扛住 1 秒抖动）。</summary>
+        private const int BufferSize = 64;
+
         private readonly ITransport _transport;
         private readonly ArenaSim _sim = new ArenaSim();
         private readonly InputState[] _inputs = new InputState[2];
+
+        // 输入缓冲：收到的输入先进缓冲，每个 tick 只消费「该消费的那一帧」
+        private readonly Dictionary<uint, InputState>[] _buffered =
+        {
+            new Dictionary<uint, InputState>(BufferSize),
+            new Dictionary<uint, InputState>(BufferSize),
+        };
+        private readonly uint[] _nextSeq = new uint[2];
         private readonly uint[] _appliedSeq = new uint[2];
         private readonly int[] _rewind = new int[2];
 
@@ -22,6 +33,10 @@ namespace Arena.Net
 
         public int TicksSent { get; private set; }
         public int PacketsIn { get; private set; }
+        /// <summary>收到过但序号跳号的次数（有输入彻底没到）。</summary>
+        public int InputGaps { get; private set; }
+        /// <summary>到点时该帧还没到、只能用上一帧顶替的 tick 数——这才是「真缺输入」。</summary>
+        public int StarvedTicks { get; private set; }
         public ArenaSim Sim => _sim;
 
         public NetServer(ITransport transport)
@@ -30,7 +45,7 @@ namespace Arena.Net
             _sim.Reset();
         }
 
-        /// <summary>收包：Hello 回 Welcome，Input 交给对应玩家。</summary>
+        /// <summary>收包：Hello 回 Welcome，Input 逐帧塞进缓冲。</summary>
         public void Pump()
         {
             while (_transport.TryReceive(out var data))
@@ -44,8 +59,8 @@ namespace Arena.Net
                 }
                 else if (type == PacketType.Input)
                 {
-                    var (playerId, input) = Wire.ReadInput(data);
-                    ApplyInput(playerId, input);
+                    var (playerId, frames) = Wire.ReadInputFrames(data);
+                    for (int i = 0; i < frames.Length; i++) ApplyInput(playerId, frames[i]);
                 }
             }
         }
@@ -54,18 +69,66 @@ namespace Arena.Net
         {
             if (playerId > 1) return;
             if (input.Seq <= _appliedSeq[playerId]) return;   // 乱序/重复包直接丢
-            _inputs[playerId] = input;
+            if (_appliedSeq[playerId] != 0 && input.Seq > _appliedSeq[playerId] + 1) InputGaps++;
             _appliedSeq[playerId] = input.Seq;
-            _rewind[playerId] = LagCompensation
-                ? (int)Math.Round(Math.Clamp(input.ViewLagMs, 0f, 1000f) / (TickDt * 1000f))
-                : 0;
+
+            var buf = _buffered[playerId];
+            buf[input.Seq] = input;
+            if (buf.Count > BufferSize + 8) Prune(playerId);
+        }
+
+        /// <summary>丢掉已经被消费过、或者落后太多的帧。</summary>
+        private void Prune(byte playerId)
+        {
+            var buf = _buffered[playerId];
+            uint floor = _nextSeq[playerId];
+            var stale = new List<uint>();
+            foreach (var key in buf.Keys)
+            {
+                if (key < floor) stale.Add(key);
+            }
+            foreach (var key in stale) buf.Remove(key);
         }
 
         /// <summary>推进一个 tick 并广播快照。</summary>
         public void Tick()
         {
+            for (byte p = 0; p < 2; p++)
+            {
+                var buf = _buffered[p];
+                if (buf.Count == 0)
+                {
+                    StarvedTicks++;
+                    continue;           // 一次输入都没来过：沿用初始输入
+                }
+
+                if (_nextSeq[p] == 0)
+                {
+                    uint min = uint.MaxValue;
+                    foreach (var key in buf.Keys) if (key < min) min = key;
+                    _nextSeq[p] = min;
+                }
+
+                if (buf.TryGetValue(_nextSeq[p], out var input))
+                {
+                    buf.Remove(_nextSeq[p]);
+                    _inputs[p] = input;
+                    _rewind[p] = LagCompensation
+                        ? (int)Math.Round(Math.Clamp(input.ViewLagMs, 0f, 1000f) / (TickDt * 1000f))
+                        : 0;
+                    _nextSeq[p]++;
+                }
+                else
+                {
+                    StarvedTicks++;     // 这一帧没到：用上一帧顶一次，等它到了再补
+                }
+            }
+
             _sim.Step(_inputs, TickDt, _rewind);
-            for (int i = 0; i < 2; i++) _sim.Fighters[i].AckSeq = _appliedSeq[i];
+            for (int i = 0; i < 2; i++)
+            {
+                _sim.Fighters[i].AckSeq = _nextSeq[i] == 0 ? 0 : _nextSeq[i] - 1;
+            }
             _transport.Send(Wire.BuildSnapshot(_sim.ToSnapshot()));
             TicksSent++;
         }
@@ -80,6 +143,7 @@ namespace Arena.Net
         private readonly Queue<(double t, Vec2 pos)> _remote = new Queue<(double, Vec2)>();
 
         private readonly Dictionary<uint, double> _sentAt = new Dictionary<uint, double>();
+        private readonly List<InputState> _recent = new List<InputState>(Wire.InputRedundancy + 1);
         private uint _seq;
         private double _accum;
         private double _clock;
@@ -125,7 +189,12 @@ namespace Arena.Net
                 input.ViewLagMs = ViewLagMs;
                 _pending.Enqueue(input);
                 _sentAt[input.Seq] = _clock;
-                _transport.Send(Wire.BuildInput(ClientId, input));
+
+                // 冗余：每个包顺带最近几帧，丢一个包不至于丢一段输入
+                _recent.Add(input);
+                while (_recent.Count > Wire.InputRedundancy) _recent.RemoveAt(0);
+                _transport.Send(Wire.BuildInput(ClientId, _recent.ToArray()));
+
                 StepWith(input);
             }
 
